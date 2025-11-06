@@ -1,4 +1,4 @@
-# NSS Edge Roughness: Code Explanation
+# Code Explanation
 
 ## Functions
 
@@ -15,6 +15,8 @@ def moving_average(x, w):
 - `np.convolve(x, np.ones(w), 'valid')` slides a window of length `w` over `x` and sums up the elements inside the window.
     - `'valid'` ensures that only points where the kernel fully overlaps with `x` are included.
 
+This function is later called inside the `process_bmp()` and `plot_charts()` functions to…
+
 ### `rolling_window(a, window)`
 
 **Take an array `a` and create a “moving window” view with length `window` by sliding the window forward.**
@@ -27,6 +29,8 @@ def rolling_window(a, window):
 ```
 
 - `shape[-1]` returns the size of the last dimension of the array `a`. This ensures that it consistently retrieves the size of the last axis.
+
+This function is later called inside the `process_bmp()` and `plot_charts()` functions to…
 
 ### `find_nonblack(npy1d, threshold)`
 
@@ -43,7 +47,7 @@ def find_nonblack(npy1d, threshold):
 
 - `idx` = the index of the first value in the `npy1d` array that is **≥** `threshold` (i.e., where the value is bright enough). `argmax()` returns the first index of the maximum values.
 
-This function is later used inside the `process_bmp()` and `plot_charts()` functions to find where the wafer edge starts:
+This function is later called inside the `process_bmp()` and `plot_charts()` functions to locate the wafer edge position:
 
 ```python
         col1 = img_v[:, 5000]
@@ -67,33 +71,37 @@ This function is later used inside the `process_bmp()` and `plot_charts()` funct
         res = int(np.min(candidates))
         c1 = res + 10
         c2 = res + 230
+				roi = img_v[c1:c2, :].astype(np.float32)
 ```
-
-<aside>
-
-- Each pixel value ranges from **0 (black)** to **255 (white)**.
-- The wafer edge appears as a **bright boundary** in the image (i.e., pixel intensities jump from near 0 to higher values).
-</aside>
 
 - `col#`'s sample different horizontal positions across the image:
     - 5000, 5500 (left region)
     - 10000, 10500 (middle)
     - 20000, 21000 (right region)
 - To distinguish the wafer edge from the background, `th_50` is set to 50: pixels with intensity **≥** 50 are the surface of the wafer edge and pixels with intensity < 50 are the background.
+
+<aside>
+
+- Each pixel value (i.e., pixel intensity) ranges from **0 (black)** to **255 (white)**.
+- The wafer edge appears as a **bright boundary** in the image (i.e., pixel intensities jump from near 0 to higher values).
+</aside>
+
 - Then, the `find_nonblack()` function scans down a column `col#` and finds the first index where brightness ≥ 50. Each `res#`, therefore, returns the row index of where the wafer edge appears in the column. If no pixel meets the threshold, it returns -1.
 - `candidates` collects all edge positions (`res#`'s) into one list and removes any that returned -1 or None.
 - `res`: taking the minimum of `candidates` ensures that we capture the first visible part of the wafer edge.
-- The region of interest on the edge surface is between `res + 10` to `res + 230`.
+- The range of interest `roi` on the edge surface is between `res + 10` to `res + 230`.
 
 ### `convert_nss_rawimage(img_file)`
+
+**Process a raw `.bmp` image and detect the notch position to reconstruct the continuous wafer edge image.**
 
 ```python
 def convert_nss_rawimage(img_file):
     img_v = cv2.imread(img_file, cv2.IMREAD_GRAYSCALE)
 
     if img_v.shape[0] == 384000 and img_v.shape[1] == 512:
-        col_u = img_v[:, 5]  # detection upper notch white spot
-        col_l = img_v[:, 507]  # detection lower notch white spot
+        col_u = img_v[:, 5]
+        col_l = img_v[:, 507]
         res_u = 0
         res_l = 0
 
@@ -105,13 +113,17 @@ def convert_nss_rawimage(img_file):
             if val >= 254:
                 res_l = x
                 break
+                
+        res = np.max([res_u, res_l])
 ```
 
-The code above ensures that the loaded image has a row size of `384000` and a column size of `512`. 
+- `img_v.shape[0] == 384000 and img_v.shape[1] == 512` ensures that the loaded image has a row length (i.e., height of the image) of `384000` pixels and a column length (i.e., width of the image) of `512` pixels.
+    - *A raw `.bmp` file is vertically long image.
+- **Finding the notch**: `col_u` and `col_l` sample two vertical slices near the left (column 5) and right (column 507) edges of the image. These columns are used to detect notch white spots `val >= 254`. `res_u` and `res_l` store the **row index** where a pixel’s brightness ≥ 254. `break` ensures that only the first index is captured. `res = np.max([res_u, res_l])` finds the actual notch position (one of `res_u` or `res_l` would remain `= 0`).
+
+![WAJSCAG1204_EDL_0_Notch.png](WAJSCAG1204_EDL_0_Notch.png)
 
 ```python
-        res = np.max([res_u, res_l])  # upper or lower
-
         if res > 0:
             end_1 = int((img_v.shape[0] - res) / 1038) - 2
             top_1 = (359 - end_1 + 1)
@@ -119,18 +131,35 @@ The code above ensures that the loaded image has a row size of `384000` and a co
             img_2 = img_v[res - top_1 * 1038:res, :]
 
             img_v1 = cv2.vconcat([img_1, img_2])
-            # print(img_v1.shape)
-            for i in range(0, 360):
-                # cv2.line(img_v1, (0,i*1038), (45,i*1038), (255, 255, 255), 3)
-                # cv2.putText(img_v1, str(i), (10,i*1038+30), cv2.FONT_HERSHEY_SIMPLEX,  1, (255, 255, 255), 1, cv2.LINE_AA)
+```
 
+If the notch is found `res > 0` (`res` is the row index of the notch), then:
+
+- `end_1` finds the **number of degrees** from the notch to the end of the image:
+
+$$
+end_1=((384000-res)/1038)-2
+$$
+
+- `top_1` finds the **number of degrees** from the top of the image to the notch:
+
+$$
+top_1=359-end_1+1
+$$
+
+- `img_1` is the part of the image **after** the notch: all column data from the row indices `res` to `res + end_1 * 1038`.
+- `img_2` is the part of the image **before** the notch: all column data from the row indices `res - top_1 * 1038` to `res`.
+    - `* 1038` converts `end_1` and `top_1` to pixels or indices.
+- `cv2.vconcat([img_1, img_2])` concatenates the two parts of the image and creates a continuous wafer edge image `img_v1`.
+
+```python
+            for i in range(0, 360):
                 cv2.line(img_v1, (img_v1.shape[1] - 45, i * 1038), (img_v1.shape[1], i * 1038), (255, 255, 255), 3)
                 cv2.putText(img_v1, str(i), (img_v1.shape[1] - 60, i * 1038 + 30), cv2.FONT_HERSHEY_SIMPLEX, 1,
                             (255, 255, 255), 1, cv2.LINE_AA)
 
             img_v1 = cv2.rotate(img_v1, cv2.ROTATE_90_CLOCKWISE)
-            img_v1 = cv2.flip(img_v1, 1)  # flip left-right
-            # cv2.imwrite('.\\P1276BM\\mjl\\test.png', img_v1)
+            img_v1 = cv2.flip(img_v1, 1)
             return img_v1
         else:
             print("Can't find the notch.")
@@ -140,12 +169,52 @@ The code above ensures that the loaded image has a row size of `384000` and a co
         return np.array([])
 ```
 
-### `plot_charts()`
+- `cv2.line(...)` draws a line in the concatenated image `img_v1` along the right edge with spacing `i * 1038` corresponding to 1-degree intervals.
+- `cv2.putText(...)` labels `img_v1` with the degree number.
+- `cv2.rotate(...)` rotates `img_v1` 90 degrees.
+    - *The annotated `.bmp` file is now a horizontally long image.
+- `cv2.flip(...)` flips `img_v1` horizontally.
+
+### `turning_points(array)`
+
+**Find the indices of turning points (local minima and maxima).**
+
+```python
+def turning_points(array):
+    idx_max, idx_min = [], []
+    if (len(array) < 3):
+        return idx_min, idx_max
+
+    NEUTRAL, RISING, FALLING = range(3)
+
+    def get_state(a, b):
+        if a < b: return RISING
+        if a > b: return FALLING
+        return NEUTRAL
+
+    ps = get_state(array[0], array[1])
+    begin = 1
+    for i in range(2, len(array)):
+        s = get_state(array[i - 1], array[i])
+        if s != NEUTRAL:
+            if ps != NEUTRAL and ps != s:
+                if s == FALLING:
+                    idx_max.append((begin + i - 1) // 2)
+                else:
+                    idx_min.append((begin + i - 1) // 2)
+            begin = i
+            ps = s
+    return idx_min, idx_max
+```
+
+Compare each pair of values (`i` vs. `i-1`) and if `i` > `i-1` or `i` < `i-1`, then record it as a turning point. 
+
+### `plot_charts(bmpfile)`
 
 **Process `.bmp` file and display the annotated wafer edge image, chart, and summary table.**
 
 ```python
-def plot_chart(bmpfile):
+def plot_charts(bmpfile):
     import base64
     import streamlit.components.v1 as components
     f = bmpfile
@@ -160,6 +229,12 @@ def plot_chart(bmpfile):
     if img_v.shape[1] < (360 * mv_sdev_window_1):
         print('Invalid NSS bmp file...!')
         return []
+```
+
+- `mv_sdev_window_1 = 1038`: one degree corresponds to 1038 columns (or pixels).
+- `img_v.shape[1] < (360 * mv_sdev_window_1)` ensures that the edge image is 360-degree wide.
+
+```python
     else:
         col1 = img_v[:, 5000]
         col2 = img_v[:, 5500]
@@ -180,16 +255,24 @@ def plot_chart(bmpfile):
             print('Invalid NSS bmp file...!')
             return []
         res = int(np.min(candidates))
-        # range of interest:
         c1 = res + 10
         c2 = res + 230
-
-        # column stdev
         roi = img_v[c1:c2, :].astype(np.float32)
-        a0_0 = np.max(roi, axis=0) - np.min(roi, axis=0)  # for each column (angle), compute (max-min) over the rows within range of interest
-        a0_1 = np.std(roi, axis=0)  # for each column (angle), compute standard deviation over the rows within range of interest
-        x = np.arange(0, a0_1.shape[0])
+```
 
+If the edge image is indeed 360-degree wide, the code above locates the wafer edge position and defines the range of interest on the edge surface (refer back to the [`find_nonblack(npy1d, threshold)`](https://www.notion.so/NSS-Edge-Roughness-Code-Explanation-29daf09da6f7805aa00dd42df463d728?pvs=21) function). 
+
+```python
+        a0_0 = np.max(roi, axis=0) - np.min(roi, axis=0)
+        a0_1 = np.std(roi, axis=0)
+        x = np.arange(0, a0_1.shape[0])
+```
+
+- `a0_0`: for each column (angle), compute $Max-Min$ over the rows within the range of interest `roi`.
+- `a0_1`: for each column (angle), compute standard deviations over the rows within the range of interest `roi`.
+- `x`: an evenly spaced array from `0` to
+
+```python
         # a01_0=a0_0-np.mean(a0_0)  #1038
         a01_0 = a0_0 - np.min(a0_0[mv_sdev_window_1 * 3:mv_sdev_window_1 * -3])  # 1038
         a01_1 = np.std(rolling_window(a0_1, mv_sdev_window_1), 1) ** 2  # 1038
@@ -210,8 +293,6 @@ def plot_chart(bmpfile):
         Q99_1 = np.percentile(a02_1, 99, axis=0)
         Q90_1 = np.percentile(a02_1, 90, axis=0)
         Q50_1 = np.percentile(a02_1, 50, axis=0)
-
-        # rpt.append([img_file,Ra_0,Q50_0,Q90_0,Q99_0,Ra_1,Q50_1,Q90_1,Q99_1])
 
         # 360 ra
         rpt_360 = []
@@ -276,29 +357,24 @@ def plot_chart(bmpfile):
     if img_disp.dtype != np.uint8:  # image must be uint8 for OpenCV
         img_disp = np.clip(img_disp, 0, 255).astype(np.uint8)
     img_disp = np.ascontiguousarray(img_disp)  # ensure the array is stored continuously in memory
+```
 
+```python
     b64 = None
-
-    # 1) Try OpenCV PNG
-    try: # imencode() effectively convert image into a byte stream in a specified image format (png)
-        ok, buf = cv2.imencode(".png", img_disp, [int(cv2.IMWRITE_PNG_COMPRESSION), 3]) # set compression level 0-9; 3 is moderate compression
+    try:
+        ok, buf = cv2.imencode(".png", img_disp, [int(cv2.IMWRITE_PNG_COMPRESSION), 3])
         if ok:
             b64 = "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
-            # buf.tobytes() converts compressed image to bytes
-            # base64.b64encode(...).decode("ascii") converts those bytes to a Base64 ASCII string
-            # "data:image/png;base64,..." prefix makes it usable directly in an HTML <img> tag
     except Exception:
         b64 = None
 
-    if b64 is not None: # if the image is successfully Base64-encoded...
-        # horizontally scrollable wafer image
+    if b64 is not None:
         html = f"""
         <div style="overflow-x:auto; overflow-y:hidden; white-space:nowrap; width:100%; background:#111; ">
             <img src="{b64}"style="display:inline-block; height:{scaled_h}px; image-rendering:auto;" draggable="false" />
         </div>
         """
-        # overflow-x:auto allows horizontal scrolling
-        components.html(html, height=min(scaled_h + 24, 4000), scrolling=False) # no vertical scrolling
+        components.html(html, height=min(scaled_h + 24, 4000), scrolling=False)
 ```
 
 ## User Interface
